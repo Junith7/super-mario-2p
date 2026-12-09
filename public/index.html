@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Super Mario Bros — 2P Online</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- LOBBY SCREEN -->
+  <div id="lobby" class="lobby">
+    <div class="lobby-card">
+      <div class="badge-retro">NES NETPLAY</div>
+      <h1>SUPER MARIO BROS.</h1>
+      <p class="subtitle">2-Player Online Multiplayer</p>
+
+      <div class="lobby-actions">
+        <button id="btn-create" class="btn btn-primary">Create 2P Room</button>
+
+        <div class="divider"><span>OR JOIN A FRIEND</span></div>
+
+        <div class="join-row">
+          <input id="input-code" type="text" maxlength="4" placeholder="ROOM CODE" autocomplete="off" />
+          <button id="btn-join" class="btn btn-secondary">Join</button>
+        </div>
+
+        <div class="divider"><span>OR PLAY ALONE</span></div>
+
+        <button id="btn-solo" class="btn btn-ghost">Solo / Local Play</button>
+      </div>
+
+      <p id="lobby-error" class="error-msg"></p>
+    </div>
+  </div>
+
+  <!-- GAME SCREEN -->
+  <div id="game-view" class="game-view hidden">
+    <header class="top-bar">
+      <div class="top-left">
+        <span id="room-badge" class="pill pill-code hidden">ROOM: <strong id="room-code-text">----</strong></span>
+        <button id="btn-copy-link" class="pill pill-btn hidden" title="Copy Invite Link">Copy Link</button>
+        <span id="status-badge" class="pill pill-status">Solo</span>
+      </div>
+      <div class="top-right">
+        <button id="btn-coop" class="pill pill-btn hidden" title="Allow P2 to also control Mario (P1)">Co-op Share P1: OFF</button>
+        <button id="btn-sound" class="pill pill-btn">Sound: ON</button>
+        <button id="btn-reset" class="pill pill-btn">Reset</button>
+        <button id="btn-fullscreen" class="pill pill-btn">Full</button>
+        <button id="btn-leave" class="pill pill-danger">Exit</button>
+      </div>
+    </header>
+
+    <main class="stage">
+      <div class="tv-frame">
+        <canvas id="nes-canvas" width="256" height="240"></canvas>
+        <div id="p2-audio-note" class="audio-note hidden">P2 Guest Mode (Video streamed from Host)</div>
+      </div>
+    </main>
+
+    <!-- MOBILE / TOUCH CONTROLLER -->
+    <div class="controller">
+      <div class="dpad">
+        <button class="ctrl-btn d-up" data-btn="BUTTON_UP">▲</button>
+        <button class="ctrl-btn d-left" data-btn="BUTTON_LEFT">◀</button>
+        <div class="d-center"></div>
+        <button class="ctrl-btn d-right" data-btn="BUTTON_RIGHT">▶</button>
+        <button class="ctrl-btn d-down" data-btn="BUTTON_DOWN">▼</button>
+      </div>
+
+      <div class="mid-btns">
+        <button class="ctrl-btn pill-ctrl" data-btn="BUTTON_SELECT">SELECT</button>
+        <button class="ctrl-btn pill-ctrl" data-btn="BUTTON_START">START</button>
+      </div>
+
+      <div class="ab-btns">
+        <button class="ctrl-btn round-btn btn-b" data-btn="BUTTON_B">B</button>
+        <button class="ctrl-btn round-btn btn-a" data-btn="BUTTON_A">A</button>
+      </div>
+    </div>
+
+    <footer class="kb-hint">
+      Keyboard: Arrows / WASD = Move • Z / K = B (Run) • X / J = A (Jump) • Enter = Start • Shift = Select
+    </footer>
+  </div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="/vendor/jsnes.min.js" onerror="this.onerror=null;this.src='https://unpkg.com/jsnes@1.2.0/dist/jsnes.min.js'"></script>
+  <script src="client.js"></script>
+</body>
+</html>
