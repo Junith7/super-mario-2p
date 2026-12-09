@@ -22,6 +22,7 @@ const btnLeave = document.getElementById('btn-leave');
 const p2AudioNoteEl = document.getElementById('p2-audio-note');
 
 const canvas = document.getElementById('nes-canvas');
+const p2VideoEl = document.getElementById('p2-video');
 const ctx = canvas.getContext('2d', { alpha: false });
 const imageData = ctx.createImageData(256, 240);
 const buf32 = new Uint32Array(imageData.data.buffer);
@@ -36,17 +37,21 @@ let soundEnabled = true;
 let nes = null;
 let rafId = null;
 
-// WebRTC P2P State (Direct low-latency 60fps video + audio + DataChannel inputs)
+// WebRTC P2P State
 let rtcPeer = null;
 let rtcDataChannel = null;
 let rtcVideoActive = false;
-let rtcVideoEl = null;
 let mediaStreamDest = null;
+
+// Fallback Frame Pacing (prevents queue buildup & lag!)
+let frameInFlight = false;
+let lastFallbackSentAt = 0;
 
 const RTC_CONFIG = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' }
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' }
   ]
 };
 
@@ -84,7 +89,6 @@ function initAudio() {
 
   scriptNode.connect(audioCtx.destination);
 
-  // Also tap audio into MediaStream so P2 hears NES sound over WebRTC
   if (audioCtx.createMediaStreamDestination) {
     mediaStreamDest = audioCtx.createMediaStreamDestination();
     scriptNode.connect(mediaStreamDest);
@@ -120,86 +124,38 @@ function closeWebRTC() {
     try { rtcPeer.close(); } catch (_) {}
     rtcPeer = null;
   }
-  if (rtcVideoEl) {
-    rtcVideoEl.srcObject = null;
+  if (p2VideoEl) {
+    p2VideoEl.srcObject = null;
+    p2VideoEl.classList.add('hidden');
   }
+  canvas.classList.remove('hidden');
 }
 
 async function startWebRTCHost() {
   closeWebRTC();
   if (!window.RTCPeerConnection || !canvas.captureStream) return;
 
-  rtcPeer = new RTCPeerConnection(RTC_CONFIG);
-
-  // Capture 60fps canvas stream (+ audio if initialized)
-  const stream = canvas.captureStream(60);
-  stream.getTracks().forEach((track) => rtcPeer.addTrack(track, stream));
-
-  if (mediaStreamDest) {
-    mediaStreamDest.stream.getAudioTracks().forEach((track) => {
-      rtcPeer.addTrack(track, stream);
-    });
-  }
-
-  // Receive P2 inputs over low-latency unordered/ordered DataChannel
-  rtcPeer.ondatachannel = (event) => {
-    rtcDataChannel = event.channel;
-    rtcDataChannel.onmessage = (msg) => {
-      try {
-        handleP2Input(JSON.parse(msg.data));
-      } catch (_) {}
-    };
-  };
-
-  rtcPeer.onicecandidate = (e) => {
-    if (e.candidate) {
-      socket.emit('rtc-signal', { type: 'ice', candidate: e.candidate });
-    }
-  };
-
-  rtcPeer.onconnectionstatechange = () => {
-    if (rtcPeer && rtcPeer.connectionState === 'connected') {
-      rtcVideoActive = true;
-      statusBadgeEl.textContent = 'P2 Direct P2P (60fps)';
-    } else if (rtcPeer && (rtcPeer.connectionState === 'failed' || rtcPeer.connectionState === 'disconnected')) {
-      rtcVideoActive = false;
-    }
-  };
-
-  const offer = await rtcPeer.createOffer();
-  await rtcPeer.setLocalDescription(offer);
-  socket.emit('rtc-signal', { type: 'offer', sdp: rtcPeer.localDescription });
-}
-
-async function handleWebRTCSignal(payload) {
-  if (!window.RTCPeerConnection) return;
-
-  if (payload.type === 'offer' && role === 'p2') {
-    closeWebRTC();
+  try {
     rtcPeer = new RTCPeerConnection(RTC_CONFIG);
 
-    // Create DataChannel on P2 side for instant button presses
-    rtcDataChannel = rtcPeer.createDataChannel('inputs', { ordered: true });
+    const videoStream = canvas.captureStream(60);
+    videoStream.getVideoTracks().forEach((track) => {
+      rtcPeer.addTrack(track, videoStream);
+    });
 
-    if (!rtcVideoEl) {
-      rtcVideoEl = document.createElement('video');
-      rtcVideoEl.autoplay = true;
-      rtcVideoEl.playsInline = true;
-      rtcVideoEl.muted = false;
+    if (mediaStreamDest) {
+      mediaStreamDest.stream.getAudioTracks().forEach((track) => {
+        rtcPeer.addTrack(track, mediaStreamDest.stream);
+      });
     }
 
-    rtcPeer.ontrack = (event) => {
-      if (event.streams && event.streams[0]) {
-        rtcVideoEl.srcObject = event.streams[0];
-        rtcVideoEl.play().catch(() => {
-          rtcVideoEl.muted = true;
-          rtcVideoEl.play().catch(() => {});
-        });
-        rtcVideoActive = true;
-        p2AudioNoteEl.textContent = 'Direct P2P 60fps';
-        statusBadgeEl.textContent = 'Connected P2 (60fps)';
-        drawP2VideoLoop();
-      }
+    rtcPeer.ondatachannel = (event) => {
+      rtcDataChannel = event.channel;
+      rtcDataChannel.onmessage = (msg) => {
+        try {
+          handleP2Input(JSON.parse(msg.data));
+        } catch (_) {}
+      };
     };
 
     rtcPeer.onicecandidate = (e) => {
@@ -208,25 +164,88 @@ async function handleWebRTCSignal(payload) {
       }
     };
 
-    await rtcPeer.setRemoteDescription(new RTCSessionDescription(payload.sdp));
-    const answer = await rtcPeer.createAnswer();
-    await rtcPeer.setLocalDescription(answer);
-    socket.emit('rtc-signal', { type: 'answer', sdp: rtcPeer.localDescription });
-  } else if (payload.type === 'answer' && role === 'p1' && rtcPeer) {
-    await rtcPeer.setRemoteDescription(new RTCSessionDescription(payload.sdp));
-  } else if (payload.type === 'ice' && rtcPeer) {
-    try {
-      await rtcPeer.addIceCandidate(new RTCIceCandidate(payload.candidate));
-    } catch (_) {}
+    rtcPeer.onconnectionstatechange = () => {
+      if (!rtcPeer) return;
+      if (rtcPeer.connectionState === 'connected') {
+        rtcVideoActive = true;
+        statusBadgeEl.textContent = 'P2 Direct P2P';
+      } else if (rtcPeer.connectionState === 'failed' || rtcPeer.connectionState === 'disconnected') {
+        rtcVideoActive = false;
+        if (p2Connected) statusBadgeEl.textContent = 'P2 Relay Mode';
+      }
+    };
+
+    const offer = await rtcPeer.createOffer();
+    await rtcPeer.setLocalDescription(offer);
+    socket.emit('rtc-signal', { type: 'offer', sdp: rtcPeer.localDescription });
+  } catch (_) {
+    rtcVideoActive = false;
   }
 }
 
-function drawP2VideoLoop() {
-  if (role !== 'p2' || !rtcVideoActive || !rtcVideoEl) return;
-  if (rtcVideoEl.readyState >= 2) {
-    ctx.drawImage(rtcVideoEl, 0, 0, 256, 240);
-  }
-  requestAnimationFrame(drawP2VideoLoop);
+async function handleWebRTCSignal(payload) {
+  if (!window.RTCPeerConnection) return;
+
+  try {
+    if (payload.type === 'offer' && role === 'p2') {
+      closeWebRTC();
+      rtcPeer = new RTCPeerConnection(RTC_CONFIG);
+
+      rtcDataChannel = rtcPeer.createDataChannel('inputs', { ordered: true });
+
+      rtcPeer.ontrack = (event) => {
+        const stream = event.streams && event.streams[0];
+        if (!stream) return;
+        p2VideoEl.srcObject = stream;
+        p2VideoEl.classList.remove('hidden');
+        canvas.classList.add('hidden');
+        p2VideoEl.play().catch(() => {
+          p2VideoEl.muted = true;
+          p2VideoEl.play().catch(() => {});
+        });
+        rtcVideoActive = true;
+        p2AudioNoteEl.textContent = 'Direct P2P 60fps';
+        statusBadgeEl.textContent = 'P2P 60fps';
+      };
+
+      rtcPeer.onconnectionstatechange = () => {
+        if (!rtcPeer) return;
+        if (rtcPeer.connectionState === 'failed' || rtcPeer.connectionState === 'disconnected') {
+          rtcVideoActive = false;
+          p2VideoEl.classList.add('hidden');
+          canvas.classList.remove('hidden');
+          p2AudioNoteEl.textContent = 'Relay Mode';
+          statusBadgeEl.textContent = 'Relay Mode';
+        }
+      };
+
+      rtcPeer.onicecandidate = (e) => {
+        if (e.candidate) {
+          socket.emit('rtc-signal', { type: 'ice', candidate: e.candidate });
+        }
+      };
+
+      await rtcPeer.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+      const answer = await rtcPeer.createAnswer();
+      await rtcPeer.setLocalDescription(answer);
+      socket.emit('rtc-signal', { type: 'answer', sdp: rtcPeer.localDescription });
+    } else if (payload.type === 'answer' && role === 'p1' && rtcPeer) {
+      await rtcPeer.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+    } else if (payload.type === 'ice' && rtcPeer) {
+      await rtcPeer.addIceCandidate(new RTCIceCandidate(payload.candidate));
+    }
+  } catch (_) {}
+}
+
+function sendFallbackFrame() {
+  const now = performance.now();
+  // Send next frame only if previous frame finished or >120ms elapsed (zero queue buildup!)
+  if (frameInFlight && now - lastFallbackSentAt < 120) return;
+  frameInFlight = true;
+  lastFallbackSentAt = now;
+  const frameUrl = canvas.toDataURL('image/jpeg', 0.55);
+  socket.emit('frame', frameUrl);
+  setTimeout(() => { frameInFlight = false; }, 32);
 }
 
 async function startEmulator() {
@@ -256,13 +275,8 @@ async function startEmulator() {
       }
       ctx.putImageData(imageData, 0, 0);
 
-      // Fallback Socket.IO stream only when WebRTC P2P isn't active yet
       if (role === 'p1' && p2Connected && !rtcVideoActive) {
-        const writeBuf = socket.io?.engine?.writeBuffer;
-        if (!writeBuf || writeBuf.length < 2) {
-          const frameUrl = canvas.toDataURL('image/webp', 0.45);
-          socket.emit('frame', frameUrl);
-        }
+        sendFallbackFrame();
       }
     },
     onAudioSample: (left, right) => {
@@ -340,7 +354,7 @@ function enterGame(selectedRole, code = '') {
     btnCoop.classList.add('hidden');
     btnReset.classList.add('hidden');
     btnSound.classList.add('hidden');
-    p2AudioNoteEl.textContent = 'Connecting P2P...';
+    p2AudioNoteEl.textContent = 'Relay Mode';
     p2AudioNoteEl.classList.remove('hidden');
     statusBadgeEl.textContent = 'Connected (P2)';
     statusBadgeEl.classList.add('online');
@@ -467,7 +481,7 @@ socket.on('join-error', (msg) => {
 
 socket.on('p2-joined', () => {
   p2Connected = true;
-  statusBadgeEl.textContent = 'P2 Connected';
+  statusBadgeEl.textContent = 'P2 Relay Mode';
   statusBadgeEl.classList.add('online');
   startWebRTCHost();
 });
@@ -488,7 +502,7 @@ socket.on('host-temporarily-away', () => {
 
 socket.on('host-reconnected', () => {
   if (role === 'p2') {
-    statusBadgeEl.textContent = 'Connected (P2)';
+    statusBadgeEl.textContent = rtcVideoActive ? 'P2P 60fps' : 'Relay Mode';
     statusBadgeEl.classList.add('online');
   }
 });
@@ -500,7 +514,7 @@ socket.on('host-disconnected', () => {
 
 socket.on('rtc-signal', handleWebRTCSignal);
 
-// Fallback P2 frame receiver (when WebRTC is not active)
+// Fallback P2 frame receiver
 const frameImg = new Image();
 frameImg.onload = () => {
   if (!rtcVideoActive) {
@@ -519,9 +533,8 @@ socket.on('p2-input', handleP2Input);
 function sendButton(buttonName, pressed) {
   resumeAudio();
   if (role === 'p2') {
-    // Unmute P2 WebRTC audio on first touch/keypress
-    if (rtcVideoEl && rtcVideoEl.muted) {
-      rtcVideoEl.muted = false;
+    if (p2VideoEl && p2VideoEl.muted) {
+      p2VideoEl.muted = false;
     }
     const payload = { button: buttonName, pressed };
     if (rtcDataChannel && rtcDataChannel.readyState === 'open') {
