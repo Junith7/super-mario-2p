@@ -43,15 +43,13 @@ let rtcDataChannel = null;
 let rtcVideoActive = false;
 let mediaStreamDest = null;
 
-// Fallback Frame Pacing (prevents queue buildup & lag!)
-let frameInFlight = false;
-let lastFallbackSentAt = 0;
+// Fast Relay State (30fps lightweight WebP ~3KB/frame)
+let frameCounter = 0;
 
 const RTC_CONFIG = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun2.l.google.com:19302' }
+    { urls: 'stun:stun1.l.google.com:19302' }
   ]
 };
 
@@ -194,18 +192,24 @@ async function handleWebRTCSignal(payload) {
       rtcDataChannel = rtcPeer.createDataChannel('inputs', { ordered: true });
 
       rtcPeer.ontrack = (event) => {
+        if (event.track.kind !== 'video') return;
         const stream = event.streams && event.streams[0];
         if (!stream) return;
+
+        p2VideoEl.muted = true;
         p2VideoEl.srcObject = stream;
-        p2VideoEl.classList.remove('hidden');
-        canvas.classList.add('hidden');
-        p2VideoEl.play().catch(() => {
-          p2VideoEl.muted = true;
-          p2VideoEl.play().catch(() => {});
-        });
-        rtcVideoActive = true;
-        p2AudioNoteEl.textContent = 'Direct P2P 60fps';
-        statusBadgeEl.textContent = 'P2P 60fps';
+        p2VideoEl.play().catch(() => {});
+
+        // Only switch from canvas to <video> once actual decoded frames arrive!
+        p2VideoEl.onloadeddata = () => {
+          if (p2VideoEl.videoWidth > 0) {
+            rtcVideoActive = true;
+            p2VideoEl.classList.remove('hidden');
+            canvas.classList.add('hidden');
+            p2AudioNoteEl.textContent = 'Direct P2P 60fps';
+            statusBadgeEl.textContent = 'P2P 60fps';
+          }
+        };
       };
 
       rtcPeer.onconnectionstatechange = () => {
@@ -237,17 +241,6 @@ async function handleWebRTCSignal(payload) {
   } catch (_) {}
 }
 
-function sendFallbackFrame() {
-  const now = performance.now();
-  // Send next frame only if previous frame finished or >120ms elapsed (zero queue buildup!)
-  if (frameInFlight && now - lastFallbackSentAt < 120) return;
-  frameInFlight = true;
-  lastFallbackSentAt = now;
-  const frameUrl = canvas.toDataURL('image/jpeg', 0.55);
-  socket.emit('frame', frameUrl);
-  setTimeout(() => { frameInFlight = false; }, 32);
-}
-
 async function startEmulator() {
   if (nes) return;
   if (typeof jsnes === 'undefined') {
@@ -275,8 +268,14 @@ async function startEmulator() {
       }
       ctx.putImageData(imageData, 0, 0);
 
-      if (role === 'p1' && p2Connected && !rtcVideoActive) {
-        sendFallbackFrame();
+      frameCounter++;
+      // Keep lightweight 30fps WebP relay active whenever WebRTC P2P is not active
+      if (role === 'p1' && p2Connected && !rtcVideoActive && frameCounter % 2 === 0) {
+        const writeBuf = socket.io?.engine?.writeBuffer;
+        if (!writeBuf || writeBuf.length < 3) {
+          const frameUrl = canvas.toDataURL('image/webp', 0.35);
+          socket.emit('frame', frameUrl);
+        }
       }
     },
     onAudioSample: (left, right) => {
