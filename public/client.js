@@ -35,7 +35,20 @@ let soundEnabled = true;
 
 let nes = null;
 let rafId = null;
-let frameCounter = 0;
+
+// WebRTC P2P State (Direct low-latency 60fps video + audio + DataChannel inputs)
+let rtcPeer = null;
+let rtcDataChannel = null;
+let rtcVideoActive = false;
+let rtcVideoEl = null;
+let mediaStreamDest = null;
+
+const RTC_CONFIG = {
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' }
+  ]
+};
 
 // Web Audio Ring Buffer
 const AUDIO_BUFFER_SIZE = 8192;
@@ -70,6 +83,12 @@ function initAudio() {
   };
 
   scriptNode.connect(audioCtx.destination);
+
+  // Also tap audio into MediaStream so P2 hears NES sound over WebRTC
+  if (audioCtx.createMediaStreamDestination) {
+    mediaStreamDest = audioCtx.createMediaStreamDestination();
+    scriptNode.connect(mediaStreamDest);
+  }
 }
 
 function resumeAudio() {
@@ -77,6 +96,137 @@ function resumeAudio() {
   if (audioCtx && audioCtx.state === 'suspended') {
     audioCtx.resume();
   }
+}
+
+function handleP2Input({ button, pressed }) {
+  if (!nes || role !== 'p1') return;
+  const btnConst = jsnes.Controller[button];
+  if (btnConst === undefined) return;
+  const controllerNum = shareP1 ? 1 : 2;
+  if (pressed) {
+    nes.buttonDown(controllerNum, btnConst);
+  } else {
+    nes.buttonUp(controllerNum, btnConst);
+  }
+}
+
+function closeWebRTC() {
+  rtcVideoActive = false;
+  if (rtcDataChannel) {
+    try { rtcDataChannel.close(); } catch (_) {}
+    rtcDataChannel = null;
+  }
+  if (rtcPeer) {
+    try { rtcPeer.close(); } catch (_) {}
+    rtcPeer = null;
+  }
+  if (rtcVideoEl) {
+    rtcVideoEl.srcObject = null;
+  }
+}
+
+async function startWebRTCHost() {
+  closeWebRTC();
+  if (!window.RTCPeerConnection || !canvas.captureStream) return;
+
+  rtcPeer = new RTCPeerConnection(RTC_CONFIG);
+
+  // Capture 60fps canvas stream (+ audio if initialized)
+  const stream = canvas.captureStream(60);
+  stream.getTracks().forEach((track) => rtcPeer.addTrack(track, stream));
+
+  if (mediaStreamDest) {
+    mediaStreamDest.stream.getAudioTracks().forEach((track) => {
+      rtcPeer.addTrack(track, stream);
+    });
+  }
+
+  // Receive P2 inputs over low-latency unordered/ordered DataChannel
+  rtcPeer.ondatachannel = (event) => {
+    rtcDataChannel = event.channel;
+    rtcDataChannel.onmessage = (msg) => {
+      try {
+        handleP2Input(JSON.parse(msg.data));
+      } catch (_) {}
+    };
+  };
+
+  rtcPeer.onicecandidate = (e) => {
+    if (e.candidate) {
+      socket.emit('rtc-signal', { type: 'ice', candidate: e.candidate });
+    }
+  };
+
+  rtcPeer.onconnectionstatechange = () => {
+    if (rtcPeer && rtcPeer.connectionState === 'connected') {
+      rtcVideoActive = true;
+      statusBadgeEl.textContent = 'P2 Direct P2P (60fps)';
+    } else if (rtcPeer && (rtcPeer.connectionState === 'failed' || rtcPeer.connectionState === 'disconnected')) {
+      rtcVideoActive = false;
+    }
+  };
+
+  const offer = await rtcPeer.createOffer();
+  await rtcPeer.setLocalDescription(offer);
+  socket.emit('rtc-signal', { type: 'offer', sdp: rtcPeer.localDescription });
+}
+
+async function handleWebRTCSignal(payload) {
+  if (!window.RTCPeerConnection) return;
+
+  if (payload.type === 'offer' && role === 'p2') {
+    closeWebRTC();
+    rtcPeer = new RTCPeerConnection(RTC_CONFIG);
+
+    // Create DataChannel on P2 side for instant button presses
+    rtcDataChannel = rtcPeer.createDataChannel('inputs', { ordered: true });
+
+    if (!rtcVideoEl) {
+      rtcVideoEl = document.createElement('video');
+      rtcVideoEl.autoplay = true;
+      rtcVideoEl.playsInline = true;
+      rtcVideoEl.muted = false;
+    }
+
+    rtcPeer.ontrack = (event) => {
+      if (event.streams && event.streams[0]) {
+        rtcVideoEl.srcObject = event.streams[0];
+        rtcVideoEl.play().catch(() => {
+          rtcVideoEl.muted = true;
+          rtcVideoEl.play().catch(() => {});
+        });
+        rtcVideoActive = true;
+        p2AudioNoteEl.textContent = 'Direct P2P 60fps';
+        statusBadgeEl.textContent = 'Connected P2 (60fps)';
+        drawP2VideoLoop();
+      }
+    };
+
+    rtcPeer.onicecandidate = (e) => {
+      if (e.candidate) {
+        socket.emit('rtc-signal', { type: 'ice', candidate: e.candidate });
+      }
+    };
+
+    await rtcPeer.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+    const answer = await rtcPeer.createAnswer();
+    await rtcPeer.setLocalDescription(answer);
+    socket.emit('rtc-signal', { type: 'answer', sdp: rtcPeer.localDescription });
+  } else if (payload.type === 'answer' && role === 'p1' && rtcPeer) {
+    await rtcPeer.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+  } else if (payload.type === 'ice' && rtcPeer) {
+    try {
+      await rtcPeer.addIceCandidate(new RTCIceCandidate(payload.candidate));
+    } catch (_) {}
+  }
+}
+
+function drawP2VideoLoop() {
+  if (role !== 'p2' || !rtcVideoActive || !rtcVideoEl) return;
+  if (rtcVideoEl.readyState >= 2) {
+    ctx.drawImage(rtcVideoEl, 0, 0, 256, 240);
+  }
+  requestAnimationFrame(drawP2VideoLoop);
 }
 
 async function startEmulator() {
@@ -106,10 +256,13 @@ async function startEmulator() {
       }
       ctx.putImageData(imageData, 0, 0);
 
-      frameCounter++;
-      if (role === 'p1' && p2Connected && frameCounter % 2 === 0) {
-        const frameUrl = canvas.toDataURL('image/webp', 0.65);
-        socket.emit('frame', frameUrl);
+      // Fallback Socket.IO stream only when WebRTC P2P isn't active yet
+      if (role === 'p1' && p2Connected && !rtcVideoActive) {
+        const writeBuf = socket.io?.engine?.writeBuffer;
+        if (!writeBuf || writeBuf.length < 2) {
+          const frameUrl = canvas.toDataURL('image/webp', 0.45);
+          socket.emit('frame', frameUrl);
+        }
       }
     },
     onAudioSample: (left, right) => {
@@ -148,6 +301,7 @@ function stopEmulator() {
     cancelAnimationFrame(rafId);
     rafId = null;
   }
+  closeWebRTC();
   nes = null;
 }
 
@@ -186,6 +340,7 @@ function enterGame(selectedRole, code = '') {
     btnCoop.classList.add('hidden');
     btnReset.classList.add('hidden');
     btnSound.classList.add('hidden');
+    p2AudioNoteEl.textContent = 'Connecting P2P...';
     p2AudioNoteEl.classList.remove('hidden');
     statusBadgeEl.textContent = 'Connected (P2)';
     statusBadgeEl.classList.add('online');
@@ -268,7 +423,7 @@ btnLeave.addEventListener('click', () => {
   window.location.href = window.location.pathname;
 });
 
-// Socket Reconnect Support (for mobile tab switching)
+// Socket Reconnect Support
 socket.on('connect', () => {
   if (lobbyErrorEl.textContent.startsWith('Connecting')) {
     lobbyErrorEl.textContent = '';
@@ -283,6 +438,7 @@ socket.on('rejoined', ({ p2Connected: p2Online }) => {
     p2Connected = p2Online;
     statusBadgeEl.textContent = p2Online ? 'P2 Connected' : 'Waiting for P2...';
     statusBadgeEl.classList.toggle('online', p2Online);
+    if (p2Online) startWebRTCHost();
   } else if (role === 'p2') {
     statusBadgeEl.textContent = 'Connected (P2)';
     statusBadgeEl.classList.add('online');
@@ -313,10 +469,12 @@ socket.on('p2-joined', () => {
   p2Connected = true;
   statusBadgeEl.textContent = 'P2 Connected';
   statusBadgeEl.classList.add('online');
+  startWebRTCHost();
 });
 
 socket.on('p2-disconnected', () => {
   p2Connected = false;
+  closeWebRTC();
   statusBadgeEl.textContent = 'Waiting for P2...';
   statusBadgeEl.classList.remove('online');
 });
@@ -340,34 +498,37 @@ socket.on('host-disconnected', () => {
   window.location.href = window.location.pathname;
 });
 
-// P2 receives video frames from P1
+socket.on('rtc-signal', handleWebRTCSignal);
+
+// Fallback P2 frame receiver (when WebRTC is not active)
 const frameImg = new Image();
 frameImg.onload = () => {
-  ctx.drawImage(frameImg, 0, 0, 256, 240);
+  if (!rtcVideoActive) {
+    ctx.drawImage(frameImg, 0, 0, 256, 240);
+  }
 };
 socket.on('frame', (frameUrl) => {
-  if (role === 'p2') {
+  if (role === 'p2' && !rtcVideoActive) {
     frameImg.src = frameUrl;
   }
 });
 
-// P1 receives controller inputs from P2
-socket.on('p2-input', ({ button, pressed }) => {
-  if (!nes || role !== 'p1') return;
-  const btnConst = jsnes.Controller[button];
-  if (btnConst === undefined) return;
-  const controllerNum = shareP1 ? 1 : 2;
-  if (pressed) {
-    nes.buttonDown(controllerNum, btnConst);
-  } else {
-    nes.buttonUp(controllerNum, btnConst);
-  }
-});
+// Fallback P1 input receiver
+socket.on('p2-input', handleP2Input);
 
 function sendButton(buttonName, pressed) {
   resumeAudio();
   if (role === 'p2') {
-    socket.emit('p2-input', { button: buttonName, pressed });
+    // Unmute P2 WebRTC audio on first touch/keypress
+    if (rtcVideoEl && rtcVideoEl.muted) {
+      rtcVideoEl.muted = false;
+    }
+    const payload = { button: buttonName, pressed };
+    if (rtcDataChannel && rtcDataChannel.readyState === 'open') {
+      rtcDataChannel.send(JSON.stringify(payload));
+    } else {
+      socket.emit('p2-input', payload);
+    }
   } else if (nes) {
     const btnConst = jsnes.Controller[buttonName];
     if (btnConst === undefined) return;
@@ -439,7 +600,6 @@ document.querySelectorAll('.ctrl-btn').forEach((el) => {
   el.addEventListener('pointercancel', release);
 });
 
-// Auto-fill Room Code from ?room=XXXX URL
 const urlParams = new URLSearchParams(window.location.search);
 const autoRoom = urlParams.get('room');
 if (autoRoom) {

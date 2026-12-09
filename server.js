@@ -40,7 +40,6 @@ app.get('/health', (req, res) => {
   res.json({ status: 'ok', rooms: rooms.size });
 });
 
-// rooms: Map<code, { p1: socketId | null, p2: socketId | null, cleanupTimer: NodeJS.Timeout | null }>
 const rooms = new Map();
 
 function generateRoomCode() {
@@ -119,6 +118,14 @@ io.on('connection', (socket) => {
     }
   });
 
+  // WebRTC Signaling Relay (for direct P2P 60fps low-latency stream)
+  socket.on('rtc-signal', (payload) => {
+    const code = socket.data.roomCode;
+    if (!code) return;
+    socket.to(code).emit('rtc-signal', payload);
+  });
+
+  // Fallback Socket.IO frame relay
   socket.on('frame', (frameData) => {
     const code = socket.data.roomCode;
     if (!code || socket.data.role !== 'p1') return;
@@ -128,6 +135,7 @@ io.on('connection', (socket) => {
     }
   });
 
+  // Fallback Socket.IO input relay
   socket.on('p2-input', (inputData) => {
     const code = socket.data.roomCode;
     if (!code || socket.data.role !== 'p2') return;
@@ -148,7 +156,6 @@ io.on('connection', (socket) => {
       if (room.p2) {
         io.to(room.p2).emit('host-temporarily-away');
       }
-      // Keep room alive for 2 minutes so Host can switch to WhatsApp & back on mobile
       room.cleanupTimer = setTimeout(() => {
         const current = rooms.get(code);
         if (current && !current.p1) {
