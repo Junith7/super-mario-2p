@@ -5,18 +5,18 @@ const fs = require('fs');
 const { Server } = require('socket.io');
 
 const app = express();
-const server = http.createServer(app);
+const server = http.Server(app);
 const io = new Server(server, {
   cors: { origin: '*' },
-  maxHttpBufferSize: 1e6 // 1MB max per frame
+  maxHttpBufferSize: 1e6,
+  pingTimeout: 60000,
+  pingInterval: 25000
 });
 
 const PORT = process.env.PORT || 3000;
 
-// Serve static frontend files
 app.use(express.static(path.join(__dirname, 'public')));
 
-// Serve jsnes from node_modules
 app.get('/vendor/jsnes.min.js', (req, res) => {
   const jsnesPath = path.join(__dirname, 'node_modules', 'jsnes', 'dist', 'jsnes.min.js');
   if (fs.existsSync(jsnesPath)) {
@@ -26,7 +26,6 @@ app.get('/vendor/jsnes.min.js', (req, res) => {
   }
 });
 
-// Serve the bundled NES ROM
 app.get('/rom/mario.nes', (req, res) => {
   const romPath = path.join(__dirname, 'roms', 'mario.nes');
   if (fs.existsSync(romPath)) {
@@ -37,12 +36,11 @@ app.get('/rom/mario.nes', (req, res) => {
   }
 });
 
-// Render health check
 app.get('/health', (req, res) => {
   res.json({ status: 'ok', rooms: rooms.size });
 });
 
-// Active multiplayer rooms: Map<roomCode, { p1: socketId, p2: socketId | null }>
+// rooms: Map<code, { p1: socketId | null, p2: socketId | null, cleanupTimer: NodeJS.Timeout | null }>
 const rooms = new Map();
 
 function generateRoomCode() {
@@ -57,11 +55,44 @@ function generateRoomCode() {
 io.on('connection', (socket) => {
   socket.on('create-room', () => {
     const code = generateRoomCode();
-    rooms.set(code, { p1: socket.id, p2: null });
+    rooms.set(code, { p1: socket.id, p2: null, cleanupTimer: null });
     socket.join(code);
     socket.data.roomCode = code;
     socket.data.role = 'p1';
     socket.emit('room-created', { code, role: 'p1' });
+  });
+
+  socket.on('rejoin-room', ({ code: rawCode, role }) => {
+    const code = String(rawCode || '').trim().toUpperCase();
+    const room = rooms.get(code);
+    if (!room) {
+      socket.emit('room-expired');
+      return;
+    }
+
+    if (role === 'p1') {
+      if (room.cleanupTimer) {
+        clearTimeout(room.cleanupTimer);
+        room.cleanupTimer = null;
+      }
+      room.p1 = socket.id;
+      socket.join(code);
+      socket.data.roomCode = code;
+      socket.data.role = 'p1';
+      socket.emit('rejoined', { code, role: 'p1', p2Connected: Boolean(room.p2) });
+      if (room.p2) {
+        io.to(room.p2).emit('host-reconnected');
+      }
+    } else if (role === 'p2') {
+      room.p2 = socket.id;
+      socket.join(code);
+      socket.data.roomCode = code;
+      socket.data.role = 'p2';
+      socket.emit('rejoined', { code, role: 'p2', p2Connected: true });
+      if (room.p1) {
+        io.to(room.p1).emit('p2-joined');
+      }
+    }
   });
 
   socket.on('join-room', (rawCode) => {
@@ -69,10 +100,10 @@ io.on('connection', (socket) => {
     const room = rooms.get(code);
 
     if (!room) {
-      socket.emit('join-error', 'Room not found! Check the code and try again.');
+      socket.emit('join-error', `Room "${code}" not found! Ask Host to stay on the game tab or create a new room.`);
       return;
     }
-    if (room.p2) {
+    if (room.p2 && room.p2 !== socket.id) {
       socket.emit('join-error', 'Room is already full (2/2 players).');
       return;
     }
@@ -83,10 +114,11 @@ io.on('connection', (socket) => {
     socket.data.role = 'p2';
 
     socket.emit('room-joined', { code, role: 'p2' });
-    io.to(room.p1).emit('p2-joined');
+    if (room.p1) {
+      io.to(room.p1).emit('p2-joined');
+    }
   });
 
-  // P1 streams compressed video frames to P2
   socket.on('frame', (frameData) => {
     const code = socket.data.roomCode;
     if (!code || socket.data.role !== 'p1') return;
@@ -96,7 +128,6 @@ io.on('connection', (socket) => {
     }
   });
 
-  // P2 sends controller inputs to P1
   socket.on('p2-input', (inputData) => {
     const code = socket.data.roomCode;
     if (!code || socket.data.role !== 'p2') return;
@@ -112,14 +143,26 @@ io.on('connection', (socket) => {
     const room = rooms.get(code);
     if (!room) return;
 
-    if (socket.data.role === 'p1') {
+    if (socket.data.role === 'p1' && room.p1 === socket.id) {
+      room.p1 = null;
       if (room.p2) {
-        io.to(room.p2).emit('host-disconnected');
+        io.to(room.p2).emit('host-temporarily-away');
       }
-      rooms.delete(code);
-    } else if (socket.data.role === 'p2') {
+      // Keep room alive for 2 minutes so Host can switch to WhatsApp & back on mobile
+      room.cleanupTimer = setTimeout(() => {
+        const current = rooms.get(code);
+        if (current && !current.p1) {
+          if (current.p2) {
+            io.to(current.p2).emit('host-disconnected');
+          }
+          rooms.delete(code);
+        }
+      }, 120000);
+    } else if (socket.data.role === 'p2' && room.p2 === socket.id) {
       room.p2 = null;
-      io.to(room.p1).emit('p2-disconnected');
+      if (room.p1) {
+        io.to(room.p1).emit('p2-disconnected');
+      }
     }
   });
 });

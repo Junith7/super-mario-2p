@@ -79,8 +79,8 @@ function resumeAudio() {
   }
 }
 
-// Start Emulator (for Solo & P1 Host)
 async function startEmulator() {
+  if (nes) return;
   if (typeof jsnes === 'undefined') {
     alert('Emulator library failed to load. Please refresh.');
     return;
@@ -106,7 +106,6 @@ async function startEmulator() {
       }
       ctx.putImageData(imageData, 0, 0);
 
-      // Stream every 2nd frame (~30fps) to P2 if connected
       frameCounter++;
       if (role === 'p1' && p2Connected && frameCounter % 2 === 0) {
         const frameUrl = canvas.toDataURL('image/webp', 0.65);
@@ -126,7 +125,6 @@ async function startEmulator() {
 
   nes.loadROM(romBinary);
 
-  // 60 FPS Loop
   let lastTime = performance.now();
   const FRAME_MS = 1000 / 60;
   let accumulator = 0;
@@ -153,7 +151,6 @@ function stopEmulator() {
   nes = null;
 }
 
-// Enter Game Screen
 function enterGame(selectedRole, code = '') {
   role = selectedRole;
   roomCode = code;
@@ -198,6 +195,11 @@ function enterGame(selectedRole, code = '') {
 // Lobby Buttons
 btnCreate.addEventListener('click', () => {
   resumeAudio();
+  if (!socket.connected) {
+    lobbyErrorEl.textContent = 'Connecting to server... please wait 5 seconds and tap again.';
+    return;
+  }
+  lobbyErrorEl.textContent = '';
   socket.emit('create-room');
 });
 
@@ -207,6 +209,11 @@ btnJoin.addEventListener('click', () => {
     lobbyErrorEl.textContent = 'Enter a 4-character room code.';
     return;
   }
+  if (!socket.connected) {
+    lobbyErrorEl.textContent = 'Connecting to server... please wait 5 seconds and tap Join again.';
+    return;
+  }
+  lobbyErrorEl.textContent = 'Joining room...';
   socket.emit('join-room', code);
 });
 
@@ -222,10 +229,14 @@ btnSolo.addEventListener('click', () => {
 // Top Bar Actions
 btnCopyLink.addEventListener('click', () => {
   const url = `${window.location.origin}/?room=${roomCode}`;
-  navigator.clipboard?.writeText(url).then(() => {
-    btnCopyLink.textContent = 'Copied!';
-    setTimeout(() => (btnCopyLink.textContent = 'Copy Link'), 1500);
-  });
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(url).then(() => {
+      btnCopyLink.textContent = 'Copied!';
+      setTimeout(() => (btnCopyLink.textContent = 'Copy Link'), 1500);
+    });
+  } else {
+    prompt('Copy this invite link:', url);
+  }
 });
 
 btnCoop.addEventListener('click', () => {
@@ -257,6 +268,34 @@ btnLeave.addEventListener('click', () => {
   window.location.href = window.location.pathname;
 });
 
+// Socket Reconnect Support (for mobile tab switching)
+socket.on('connect', () => {
+  if (lobbyErrorEl.textContent.startsWith('Connecting')) {
+    lobbyErrorEl.textContent = '';
+  }
+  if ((role === 'p1' || role === 'p2') && roomCode) {
+    socket.emit('rejoin-room', { code: roomCode, role });
+  }
+});
+
+socket.on('rejoined', ({ p2Connected: p2Online }) => {
+  if (role === 'p1') {
+    p2Connected = p2Online;
+    statusBadgeEl.textContent = p2Online ? 'P2 Connected' : 'Waiting for P2...';
+    statusBadgeEl.classList.toggle('online', p2Online);
+  } else if (role === 'p2') {
+    statusBadgeEl.textContent = 'Connected (P2)';
+    statusBadgeEl.classList.add('online');
+  }
+});
+
+socket.on('room-expired', () => {
+  if (role === 'p1' || role === 'p2') {
+    alert('Room expired. Returning to lobby.');
+    window.location.href = window.location.pathname;
+  }
+});
+
 // Socket Events
 socket.on('room-created', ({ code }) => {
   enterGame('p1', code);
@@ -280,6 +319,20 @@ socket.on('p2-disconnected', () => {
   p2Connected = false;
   statusBadgeEl.textContent = 'Waiting for P2...';
   statusBadgeEl.classList.remove('online');
+});
+
+socket.on('host-temporarily-away', () => {
+  if (role === 'p2') {
+    statusBadgeEl.textContent = 'Host reconnecting...';
+    statusBadgeEl.classList.remove('online');
+  }
+});
+
+socket.on('host-reconnected', () => {
+  if (role === 'p2') {
+    statusBadgeEl.textContent = 'Connected (P2)';
+    statusBadgeEl.classList.add('online');
+  }
 });
 
 socket.on('host-disconnected', () => {
@@ -311,7 +364,6 @@ socket.on('p2-input', ({ button, pressed }) => {
   }
 });
 
-// Unified Input Handler
 function sendButton(buttonName, pressed) {
   resumeAudio();
   if (role === 'p2') {
